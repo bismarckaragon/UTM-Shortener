@@ -1279,6 +1279,391 @@ app.get('/api/analytics', requireAuth, (req, res) => {
   }
 });
 
+// Export full analytics report as Markdown (ideal for NotebookLM) or CSV (Excel/Sheets)
+app.get('/api/analytics/export', requireAuth, (req, res) => {
+  try {
+    const { campaignGroup, format = 'markdown' } = req.query;
+    const activeGroup = (campaignGroup && campaignGroup !== 'all') ? String(campaignGroup) : null;
+
+    let campaignLabel = 'Todas las campañas';
+    let groupUtms = [];
+    if (activeGroup) {
+      const campRow = db.prepare('SELECT name, utm_campaigns FROM campaigns WHERE id = ?').get(activeGroup);
+      if (campRow) {
+        campaignLabel = campRow.name;
+        if (campRow.utm_campaigns) {
+          groupUtms = campRow.utm_campaigns.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+        }
+      }
+    }
+
+    const linkFilter = activeGroup ? 'WHERE l.campaign_group = ?' : '';
+    const params = activeGroup ? [activeGroup] : [];
+
+    const clicksFilter = activeGroup ? 'WHERE link_id IN (SELECT id FROM links WHERE campaign_group = ?)' : '';
+    const clickParams = activeGroup ? [activeGroup] : [];
+
+    let convFilter = '';
+    const convParams = [];
+    if (activeGroup) {
+      if (groupUtms.length > 0) {
+        const ph = groupUtms.map(() => '?').join(',');
+        convFilter = `WHERE (campaign_group = ? OR LOWER(utm_campaign) IN (${ph}))`;
+        convParams.push(activeGroup, ...groupUtms);
+      } else {
+        convFilter = 'WHERE campaign_group = ?';
+        convParams.push(activeGroup);
+      }
+    }
+
+    const linksSummary = db.prepare(`
+      SELECT COUNT(*) as total_links, COALESCE(SUM(clicks_count), 0) as total_clicks
+      FROM links l
+      ${linkFilter ? linkFilter + " AND l.slug NOT LIKE '__direct_%' AND l.slug != '__landing_direct'" : "WHERE l.slug NOT LIKE '__direct_%' AND l.slug != '__landing_direct'"}
+    `).get(...params);
+
+    const clicksSummary = db.prepare(`
+      SELECT COUNT(*) as recorded_clicks, COUNT(DISTINCT ip_hash) as unique_visitors
+      FROM clicks
+      ${clicksFilter}
+    `).get(...clickParams);
+
+    const convSummary = db.prepare(`
+      SELECT COUNT(*) as total_conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions
+      ${convFilter}
+    `).get(...convParams);
+
+    const convAliasFilter = convFilter ? convFilter.replace(/^WHERE\s+/i, 'AND ') : '';
+    const trackedStats = db.prepare(`
+      SELECT 
+        (SELECT COUNT(*) FROM clicks c JOIN links l ON c.link_id = l.id ${linkFilter}) as tracked_clicks,
+        (
+          SELECT COUNT(*) 
+          FROM conversions c
+          WHERE LOWER(c.utm_source) IN (SELECT DISTINCT LOWER(utm_source) FROM links l ${linkFilter})
+          ${convAliasFilter}
+        ) as tracked_conversions
+    `).get(...params, ...params, ...convParams);
+
+    const sendsSummary = db.prepare(`
+      SELECT COALESCE(SUM(ls.quantity), 0) as total_sends
+      FROM link_sends ls
+      LEFT JOIN links l ON ls.link_id = l.id
+      ${linkFilter}
+    `).get(...params);
+
+    const totalClicks = clicksSummary?.recorded_clicks || linksSummary?.total_clicks || 0;
+    const totalConvs = convSummary?.total_conversions || 0;
+    const trackedClicks = trackedStats?.tracked_clicks || linksSummary?.total_clicks || 0;
+    const trackedConvs = trackedStats?.tracked_conversions || 0;
+    const convRate = trackedClicks > 0 ? Number(((trackedConvs / trackedClicks) * 100).toFixed(2)) : 0;
+    const totalSends = sendsSummary?.total_sends || 0;
+
+    // Complete Link Funnel (no short limit)
+    const realLinkConditions = ["l.slug NOT LIKE '__direct_%'", "l.slug != '__landing_direct'"];
+    if (activeGroup) realLinkConditions.push('l.campaign_group = ?');
+
+    const linkFunnel = db.prepare(`
+      SELECT
+        l.slug, l.channel_name, l.campaign_name, l.utm_source, l.utm_medium, l.utm_campaign, l.utm_content, l.utm_term,
+        COALESCE((SELECT SUM(ls.quantity) FROM link_sends ls WHERE ls.link_id = l.id OR LOWER(ls.slug) = LOWER(l.slug)), l.sends_count, 0) as sends,
+        COALESCE((SELECT COUNT(*) FROM clicks c WHERE c.link_id = l.id), l.clicks_count, 0) as clicks,
+        (
+          SELECT COUNT(*)
+          FROM conversions conv
+          WHERE LOWER(COALESCE(conv.utm_source, '')) = LOWER(COALESCE(l.utm_source, ''))
+            AND (l.utm_medium IS NULL OR l.utm_medium = '' OR LOWER(COALESCE(conv.utm_medium, '')) = LOWER(l.utm_medium))
+            AND (l.utm_campaign IS NULL OR l.utm_campaign = '' OR LOWER(COALESCE(conv.utm_campaign, '')) = LOWER(l.utm_campaign))
+            AND (l.utm_content IS NULL OR l.utm_content = '' OR LOWER(COALESCE(conv.utm_content, '')) = LOWER(l.utm_content))
+            AND (l.utm_term IS NULL OR l.utm_term = '' OR LOWER(COALESCE(conv.utm_term, '')) = LOWER(l.utm_term))
+        ) as conversions
+      FROM links l
+      WHERE ${realLinkConditions.join(' AND ')}
+      ORDER BY sends DESC, clicks DESC, conversions DESC
+    `).all(...params);
+
+    // Sources, Mediums, Contents (complete, untruncated)
+    const bySource = db.prepare(`
+      SELECT COALESCE(COALESCE(c.utm_source, l.utm_source), 'directo') as source, COUNT(c.id) as clicks
+      FROM clicks c LEFT JOIN links l ON c.link_id = l.id ${linkFilter}
+      GROUP BY source ORDER BY clicks DESC
+    `).all(...params);
+
+    const convBySource = db.prepare(`
+      SELECT COALESCE(utm_source, 'directo') as source, COUNT(*) as conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions ${convFilter} GROUP BY source ORDER BY conversions DESC
+    `).all(...convParams);
+
+    const byMedium = db.prepare(`
+      SELECT COALESCE(COALESCE(c.utm_medium, l.utm_medium), 'ninguno') as medium, COUNT(c.id) as clicks
+      FROM clicks c LEFT JOIN links l ON c.link_id = l.id ${linkFilter}
+      GROUP BY medium ORDER BY clicks DESC
+    `).all(...params);
+
+    const convByMedium = db.prepare(`
+      SELECT COALESCE(utm_medium, 'ninguno') as medium, COUNT(*) as conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions ${convFilter} GROUP BY medium ORDER BY conversions DESC
+    `).all(...convParams);
+
+    const byContent = db.prepare(`
+      SELECT COALESCE(COALESCE(l.utm_content, c.utm_content), 'sin_contenido') as content, COUNT(c.id) as clicks
+      FROM clicks c LEFT JOIN links l ON c.link_id = l.id ${linkFilter}
+      GROUP BY content ORDER BY clicks DESC
+    `).all(...params);
+
+    const convByContent = db.prepare(`
+      SELECT COALESCE(utm_content, 'sin_contenido') as content, COUNT(*) as conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions ${convFilter} GROUP BY content ORDER BY conversions DESC
+    `).all(...convParams);
+
+    const convByTerm = db.prepare(`
+      SELECT COALESCE(NULLIF(utm_term, ''), 'sin_audiencia') as term, COUNT(*) as conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions ${convFilter} GROUP BY term ORDER BY conversions DESC
+    `).all(...convParams);
+
+    const convByVariante = db.prepare(`
+      SELECT COALESCE(NULLIF(variante, ''), 'sin_variante') as variante, COUNT(*) as conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions ${convFilter} GROUP BY variante ORDER BY conversions DESC
+    `).all(...convParams);
+
+    const byCountry = db.prepare(`
+      SELECT COALESCE(country, 'Desconocido') as country, COUNT(c.id) as clicks
+      FROM clicks c LEFT JOIN links l ON c.link_id = l.id ${linkFilter}
+      GROUP BY country ORDER BY clicks DESC
+    `).all(...params);
+
+    const byDevice = db.prepare(`
+      SELECT COALESCE(device_type, 'Desconocido') as device_type, COUNT(c.id) as clicks
+      FROM clicks c LEFT JOIN links l ON c.link_id = l.id ${linkFilter}
+      GROUP BY device_type ORDER BY clicks DESC
+    `).all(...params);
+
+    const clicksTimeline = db.prepare(`
+      SELECT strftime('%Y-%m-%d', c.timestamp) as date, COUNT(c.id) as clicks, COUNT(DISTINCT c.ip_hash) as unique_clicks
+      FROM clicks c LEFT JOIN links l ON c.link_id = l.id ${linkFilter}
+      GROUP BY date ORDER BY date ASC
+    `).all(...params);
+
+    const convsTimeline = db.prepare(`
+      SELECT strftime('%Y-%m-%d', timestamp) as date, COUNT(*) as conversions, COUNT(DISTINCT email) as unique_leads
+      FROM conversions ${convFilter}
+      GROUP BY date ORDER BY date ASC
+    `).all(...convParams);
+
+    // Merge helper
+    const mergeDim = (clicksArr, convsArr, key) => {
+      const keys = Array.from(new Set([
+        ...clicksArr.map(r => String(r[key]).toLowerCase()),
+        ...convsArr.map(r => String(r[key]).toLowerCase())
+      ]));
+      return keys.map(k => {
+        const cl = clicksArr.find(r => String(r[key]).toLowerCase() === k);
+        const cv = convsArr.find(r => String(r[key]).toLowerCase() === k);
+        const clicks = cl ? cl.clicks : 0;
+        const conversions = cv ? cv.conversions : 0;
+        const unique_leads = cv ? cv.unique_leads : 0;
+        const rate = clicks > 0 ? Number(((conversions / clicks) * 100).toFixed(1)) : null;
+        return { name: k, clicks, conversions, unique_leads, rate };
+      }).sort((a, b) => b.conversions - a.conversions || b.clicks - a.clicks);
+    };
+
+    const sourceRows = mergeDim(bySource, convBySource, 'source');
+    const mediumRows = mergeDim(byMedium, convByMedium, 'medium');
+    const contentRows = mergeDim(byContent, convByContent, 'content');
+
+    const allDates = Array.from(new Set([
+      ...clicksTimeline.map(r => r.date),
+      ...convsTimeline.map(r => r.date)
+    ])).filter(Boolean).sort();
+
+    const timelineRows = allDates.map(d => {
+      const cl = clicksTimeline.find(r => r.date === d);
+      const cv = convsTimeline.find(r => r.date === d);
+      return {
+        date: d,
+        clicks: cl ? cl.clicks : 0,
+        unique_clicks: cl ? cl.unique_clicks : 0,
+        conversions: cv ? cv.conversions : 0,
+        unique_leads: cv ? cv.unique_leads : 0
+      };
+    });
+
+    const todaySlug = new Date().toISOString().split('T')[0];
+    const safeCampSlug = campaignLabel.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+
+    if (String(format).toLowerCase() === 'csv') {
+      const esc = (v) => {
+        if (v === null || v === undefined) return '';
+        const s = String(v);
+        if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+          return `"${s.replace(/"/g, '""')}"`;
+        }
+        return s;
+      };
+
+      const csvLines = [];
+      csvLines.push(['Seccion', 'Elemento', 'Canal', 'Medio', 'Campana', 'Contenido', 'Enviados_GHL', 'Clics', 'Visitantes_Unicos', 'Registros_Reales', 'Leads_Unicos', 'Tasa_Apertura_%', 'Tasa_Conversion_Clic_Lead_%', 'Tasa_Envio_Lead_%'].join(','));
+
+      // Resumen
+      csvLines.push(['RESUMEN', campaignLabel, 'TODOS', 'TODOS', groupUtms.join('|'), '', totalSends, totalClicks, clicksSummary?.unique_visitors || 0, totalConvs, convSummary?.unique_leads || 0, totalSends > 0 ? ((totalClicks / totalSends) * 100).toFixed(1) : '', convRate, totalSends > 0 ? ((totalConvs / totalSends) * 100).toFixed(1) : ''].map(esc).join(','));
+
+      // Embudo por Link
+      for (const l of linkFunnel) {
+        const openRate = l.sends > 0 ? ((l.clicks / l.sends) * 100).toFixed(1) : '';
+        const clRate = l.clicks > 0 ? ((l.conversions / l.clicks) * 100).toFixed(1) : '';
+        const slRate = l.sends > 0 ? ((l.conversions / l.sends) * 100).toFixed(1) : '';
+        csvLines.push(['EMBUDO_LINK', `/${l.slug}`, l.utm_source || '', l.utm_medium || '', l.utm_campaign || l.campaign_name || '', l.utm_content || '', l.sends, l.clicks, '', l.conversions, '', openRate, clRate, slRate].map(esc).join(','));
+      }
+
+      // Canales
+      for (const s of sourceRows) {
+        csvLines.push(['POR_CANAL', s.name, s.name, '', '', '', '', s.clicks, '', s.conversions, s.unique_leads, '', s.rate !== null ? s.rate : 'N/A', ''].map(esc).join(','));
+      }
+
+      // Medios
+      for (const m of mediumRows) {
+        csvLines.push(['POR_MEDIO', m.name, '', m.name, '', '', '', m.clicks, '', m.conversions, m.unique_leads, '', m.rate !== null ? m.rate : 'N/A', ''].map(esc).join(','));
+      }
+
+      // Contenidos / Creativos
+      for (const c of contentRows) {
+        csvLines.push(['POR_CONTENIDO', c.name, '', '', '', c.name, '', c.clicks, '', c.conversions, c.unique_leads, '', c.rate !== null ? c.rate : 'N/A', ''].map(esc).join(','));
+      }
+
+      // Variantes de Landing
+      for (const v of convByVariante) {
+        csvLines.push(['POR_VARIANTE', v.variante, '', '', '', '', '', '', '', v.conversions, v.unique_leads, '', '', ''].map(esc).join(','));
+      }
+
+      // Audiencias / utm_term
+      for (const t of convByTerm) {
+        csvLines.push(['POR_AUDIENCIA', t.term, '', '', '', '', '', '', '', t.conversions, t.unique_leads, '', '', ''].map(esc).join(','));
+      }
+
+      // Timeline diario
+      for (const d of timelineRows) {
+        csvLines.push(['EVOLUCION_DIARIA', d.date, '', '', '', '', '', d.clicks, d.unique_clicks, d.conversions, d.unique_leads, '', d.clicks > 0 ? ((d.conversions / d.clicks) * 100).toFixed(1) : '', ''].map(esc).join(','));
+      }
+
+      // Países y Dispositivos
+      for (const p of byCountry) {
+        csvLines.push(['POR_PAIS', p.country, '', '', '', '', '', p.clicks, '', '', '', '', '', ''].map(esc).join(','));
+      }
+      for (const dv of byDevice) {
+        csvLines.push(['POR_DISPOSITIVO', dv.device_type, '', '', '', '', '', dv.clicks, '', '', '', '', '', ''].map(esc).join(','));
+      }
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="analitica_${safeCampSlug}_${todaySlug}.csv"`);
+      return res.send('\uFEFF' + csvLines.join('\n'));
+    }
+
+    // Default: Rich Markdown report optimized for NotebookLM
+    const md = [];
+    md.push(`# Reporte de Analítica UTM & Conversiones: ${campaignLabel}`);
+    md.push('');
+    md.push(`- **Fecha de exportación:** ${new Date().toISOString()}`);
+    md.push(`- **Campaña / Etapa filtrada:** ${campaignLabel}`);
+    if (groupUtms.length > 0) md.push(`- **UTMs de campaña incluidas:** ${groupUtms.join(', ')}`);
+    md.push(`- **Nota metodológica:** Los canales con tráfico directo (como anuncios de Meta Ads que no pasan por el acortador) pueden mostrar \`0 clics\` y tasa \`N/A (sin clics medidos)\`. La tasa global de conversión se calcula estrictamente sobre los canales rastreados por el acortador.`);
+    md.push('');
+
+    md.push(`## 1. Resumen Ejecutivo (KPIs)`);
+    md.push(`| Métrica | Valor | Detalle |`);
+    md.push(`| :--- | :---: | :--- |`);
+    md.push(`| **Links Enviados (GHL)** | ${totalSends} | Disparos recibidos desde automatizaciones / workflows |`);
+    md.push(`| **Clics Totales** | ${totalClicks} | ${clicksSummary?.unique_visitors || 0} visitantes únicos |`);
+    md.push(`| **Registros Reales (Leads)** | ${totalConvs} | ${convSummary?.unique_leads || 0} correos electrónicos únicos |`);
+    md.push(`| **Conversión Enlaces Rastreados** | ${convRate}% | ${trackedConvs} leads provenientes de ${trackedClicks} clics medidos |`);
+    md.push(`| **Enlaces Activos** | ${linksSummary?.total_links || 0} | Links acortados en esta campaña |`);
+    md.push('');
+
+    md.push(`## 2. Rendimiento por Canal (utm_source)`);
+    md.push(`| Canal (utm_source) | Clics | Registros Reales | Leads Únicos | Tasa de Conversión |`);
+    md.push(`| :--- | :---: | :---: | :---: | :---: |`);
+    for (const s of sourceRows) {
+      md.push(`| ${s.name} | ${s.clicks} | ${s.conversions} | ${s.unique_leads} | ${s.rate !== null ? `${s.rate}%` : 'N/A (sin clics)'} |`);
+    }
+    md.push('');
+
+    md.push(`## 3. Rendimiento por Medio (utm_medium)`);
+    md.push(`| Medio (utm_medium) | Clics | Registros Reales | Leads Únicos | Tasa de Conversión |`);
+    md.push(`| :--- | :---: | :---: | :---: | :---: |`);
+    for (const m of mediumRows) {
+      md.push(`| ${m.name} | ${m.clicks} | ${m.conversions} | ${m.unique_leads} | ${m.rate !== null ? `${m.rate}%` : 'N/A (sin clics)'} |`);
+    }
+    md.push('');
+
+    md.push(`## 4. Embudo por Link Acortado (Enviados GHL → Abiertos → Registros)`);
+    md.push(`| Enlace | Canal / UTMs | Enviados (GHL) | Abiertos (Clics) | % Apertura | Registros | Conv. Clic→Lead | Conv. Envío→Lead |`);
+    md.push(`| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |`);
+    for (const l of linkFunnel) {
+      const utmDesc = [l.utm_source, l.utm_medium, l.utm_content].filter(Boolean).join(' · ') || l.channel_name || '-';
+      const openRate = l.sends > 0 ? `${((l.clicks / l.sends) * 100).toFixed(1)}%` : '—';
+      const clRate = l.clicks > 0 ? `${((l.conversions / l.clicks) * 100).toFixed(1)}%` : '—';
+      const slRate = l.sends > 0 ? `${((l.conversions / l.sends) * 100).toFixed(1)}%` : '—';
+      md.push(`| /${l.slug} | ${utmDesc} | ${l.sends} | ${l.clicks} | ${openRate} | ${l.conversions} | ${clRate} | ${slRate} |`);
+    }
+    md.push('');
+
+    md.push(`## 5. Efectividad de Mensajes y Creativos (utm_content)`);
+    md.push(`| Mensaje / Creativo (utm_content) | Clics | Registros Reales | Leads Únicos | Tasa de Conversión |`);
+    md.push(`| :--- | :---: | :---: | :---: | :---: |`);
+    for (const c of contentRows) {
+      md.push(`| ${c.name} | ${c.clicks} | ${c.conversions} | ${c.unique_leads} | ${c.rate !== null ? `${c.rate}%` : 'N/A'} |`);
+    }
+    md.push('');
+
+    md.push(`## 6. Variantes de Landing Page (Test A/B)`);
+    md.push(`| Variante | Registros Reales | Leads Únicos |`);
+    md.push(`| :--- | :---: | :---: |`);
+    for (const v of convByVariante) {
+      md.push(`| ${v.variante} | ${v.conversions} | ${v.unique_leads} |`);
+    }
+    md.push('');
+
+    md.push(`## 7. Audiencias / Conjuntos de Anuncios (utm_term)`);
+    md.push(`| Audiencia (utm_term) | Registros Reales | Leads Únicos |`);
+    md.push(`| :--- | :---: | :---: |`);
+    for (const t of convByTerm) {
+      md.push(`| ${t.term} | ${t.conversions} | ${t.unique_leads} |`);
+    }
+    md.push('');
+
+    md.push(`## 8. Evolución Diaria (Clics vs Registros)`);
+    md.push(`| Fecha | Clics | Visitantes Únicos | Registros Reales | Leads Únicos |`);
+    md.push(`| :--- | :---: | :---: | :---: | :---: |`);
+    for (const d of timelineRows) {
+      md.push(`| ${d.date} | ${d.clicks} | ${d.unique_clicks} | ${d.conversions} | ${d.unique_leads} |`);
+    }
+    md.push('');
+
+    md.push(`## 9. Geografía y Dispositivos de los Clics`);
+    md.push(`### Países`);
+    md.push(`| País | Clics |`);
+    md.push(`| :--- | :---: |`);
+    for (const p of byCountry) {
+      md.push(`| ${p.country} | ${p.clicks} |`);
+    }
+    md.push('');
+    md.push(`### Dispositivos`);
+    md.push(`| Dispositivo | Clics |`);
+    md.push(`| :--- | :---: |`);
+    for (const dv of byDevice) {
+      md.push(`| ${dv.device_type} | ${dv.clicks} |`);
+    }
+    md.push('');
+
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="analitica_${safeCampSlug}_${todaySlug}_notebooklm.md"`);
+    return res.send(md.join('\n'));
+  } catch (error) {
+    console.error('[Analytics Export Error]', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Serve frontend static build if running in combined container
 const distPath = path.join(__dirname, '../frontend/dist');
 app.use(express.static(distPath));

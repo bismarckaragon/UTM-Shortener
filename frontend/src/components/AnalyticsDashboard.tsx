@@ -14,7 +14,9 @@ import {
   Check,
   Send,
   FolderKanban,
-  Plus
+  Plus,
+  Download,
+  FileText
 } from 'lucide-react';
 
 interface CampaignGroupItem {
@@ -96,6 +98,7 @@ export const AnalyticsDashboard: React.FC = () => {
   const [newCampName, setNewCampName] = useState('');
   const [newCampUtms, setNewCampUtms] = useState('');
   const [savingCamp, setSavingCamp] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<'csv' | 'markdown' | null>(null);
 
   const webhookUrl = `${window.location.origin}/api/webhook/conversion`;
   const sendWebhookUrl = `${window.location.origin}/api/webhook/send`;
@@ -189,6 +192,39 @@ export const AnalyticsDashboard: React.FC = () => {
     navigator.clipboard.writeText(`${sendWebhookUrl}?slug=TU_SLUG`);
     setCopiedSendWebhook(true);
     setTimeout(() => setCopiedSendWebhook(false), 2000);
+  };
+
+  const handleExport = async (format: 'markdown' | 'csv') => {
+    setExportingFormat(format);
+    const token = localStorage.getItem('omnya_shortener_token') || '';
+    const qs = new URLSearchParams({ format });
+    if (selectedCampaign && selectedCampaign !== 'all') {
+      qs.set('campaignGroup', selectedCampaign);
+    }
+    try {
+      const res = await fetch(`/api/analytics/export?${qs.toString()}`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!res.ok) throw new Error('Error generando el archivo de exportación');
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="?([^"]+)"?/i);
+      const fallbackExt = format === 'csv' ? 'csv' : 'md';
+      const filename = match ? match[1] : `analitica_${new Date().toISOString().split('T')[0]}.${fallbackExt}`;
+
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert(err.message || 'No se pudo descargar el reporte');
+    } finally {
+      setExportingFormat(null);
+    }
   };
 
   const funnelRows = (data?.linkFunnel || []).filter(item => !onlyWithSends || item.sends > 0);
@@ -298,6 +334,50 @@ export const AnalyticsDashboard: React.FC = () => {
           >
             <Plus size={14} />
             <span>Nueva Campaña</span>
+          </button>
+
+          <button
+            onClick={() => handleExport('markdown')}
+            disabled={exportingFormat !== null}
+            title="Descarga un reporte estructurado en Markdown (.md) optimizado para subir directamente como fuente a NotebookLM"
+            style={{
+              background: 'rgba(16, 185, 129, 0.14)',
+              border: '1px solid var(--success)',
+              color: 'var(--success)',
+              padding: '8px 12px',
+              borderRadius: '8px',
+              fontSize: '0.84rem',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              cursor: 'pointer'
+            }}
+          >
+            <FileText size={14} />
+            <span>{exportingFormat === 'markdown' ? 'Generando...' : 'NotebookLM (.md)'}</span>
+          </button>
+
+          <button
+            onClick={() => handleExport('csv')}
+            disabled={exportingFormat !== null}
+            title="Descarga todas las métricas en formato CSV para Excel o Google Sheets"
+            style={{
+              background: 'rgba(255, 255, 255, 0.07)',
+              border: '1px solid var(--border-color)',
+              color: '#e2e8f0',
+              padding: '8px 12px',
+              borderRadius: '8px',
+              fontSize: '0.84rem',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              cursor: 'pointer'
+            }}
+          >
+            <Download size={14} />
+            <span>{exportingFormat === 'csv' ? 'Generando...' : 'CSV'}</span>
           </button>
 
           <button
